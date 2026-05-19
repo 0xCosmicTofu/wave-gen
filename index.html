@@ -1,0 +1,894 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Iridescent Ribbon</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #fff; overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; cursor: grab; }
+  canvas.dragging { cursor: grabbing; }
+
+  .pan-readout {
+    position: fixed; bottom: 16px; left: 16px;
+    padding: 6px 10px;
+    background: rgba(20, 20, 24, 0.7); color: #aab;
+    font-size: 11px; font-family: ui-monospace, "SF Mono", monospace;
+    border-radius: 6px; backdrop-filter: blur(8px);
+    pointer-events: none; user-select: none;
+    z-index: 5;
+  }
+  .pan-readout strong { color: #fff; font-weight: 600; }
+  .pan-hint { color: #889; margin-left: 8px; }
+
+  .panel {
+    position: fixed; top: 16px; right: 16px; width: 280px;
+    max-height: calc(100vh - 32px); overflow-y: auto;
+    background: rgba(20, 20, 24, 0.92); color: #f0f0f4;
+    padding: 14px 16px; border-radius: 12px;
+    font-size: 12px; line-height: 1.4;
+    box-shadow: 0 8px 32px rgba(0,0,0,0.25);
+    backdrop-filter: blur(8px); z-index: 10;
+  }
+  .panel h3 {
+    margin: 14px 0 8px 0; font-size: 11px;
+    text-transform: uppercase; letter-spacing: 0.08em;
+    color: #aab; font-weight: 600;
+  }
+  .panel h3:first-child { margin-top: 0; }
+  .row { display: flex; align-items: center; gap: 8px; margin: 4px 0; }
+  .row label { flex: 0 0 90px; color: #ccd; font-size: 11px; }
+  .row input[type="range"] { flex: 1; accent-color: #9b6cff; }
+  .row input[type="color"] {
+    width: 36px; height: 24px; padding: 0; border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 4px; background: transparent; cursor: pointer;
+  }
+  .row .val {
+    flex: 0 0 40px; text-align: right; color: #fff;
+    font-variant-numeric: tabular-nums; font-size: 11px;
+  }
+  .row .hex {
+    flex: 1; color: #aab; font-family: ui-monospace, "SF Mono", monospace;
+    font-size: 10px; text-align: right;
+  }
+  .btn {
+    width: 100%; padding: 8px; margin-top: 6px;
+    background: #6a3df0; color: white;
+    border: none; border-radius: 6px;
+    font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .btn:hover { background: #7d52ff; }
+  .btn.secondary { background: rgba(255,255,255,0.08); }
+  .btn.secondary:hover { background: rgba(255,255,255,0.15); }
+  .seedRow { color: #aab; font-size: 11px; padding: 4px 2px;
+    font-variant-numeric: tabular-nums; }
+  .seedRow strong { color: #fff; }
+  .preset-select {
+    width: 100%; padding: 7px 8px; margin: 4px 0;
+    background: rgba(255,255,255,0.08); color: #fff;
+    border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 6px; font-size: 11px; font-family: inherit;
+  }
+  .hint { font-size: 10px; color: #889; margin-top: 8px; line-height: 1.3; }
+  .row-toggle {
+    display: flex; align-items: center; gap: 8px;
+    margin: 8px 0 4px 0;
+    cursor: pointer;
+  }
+  .row-toggle input[type="checkbox"] {
+    accent-color: #9b6cff;
+    width: 14px; height: 14px;
+    cursor: pointer; margin: 0;
+  }
+  .row-toggle label {
+    color: #ccd; font-size: 11px;
+    cursor: pointer; user-select: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div class="pan-readout">
+  Pan: <strong id="panReadout">0.00, 0.00</strong>
+  <span class="pan-hint">drag to pan · double-click to reset</span>
+</div>
+<div class="panel" id="panel"></div>
+
+<script>
+(() => {
+  // ───── State ─────
+  // Start values match the look we'd been tuning toward.
+  const state = {
+    // Shape
+    shape:     0,          // 0 = strip, 1 = ring, 2 = möbius
+    distance:  1.0,        // camera distance — smaller = closer, larger = further
+    camX:      0,          // camera horizontal pan (drag canvas to set)
+    camY:      0,          // camera vertical pan (drag canvas to set)
+    rotX:      0,          // pitch (rotation around X axis)
+    rotY:      0,          // yaw (rotation around Y axis)
+    rotZ:      0,          // roll (rotation around Z axis)
+    noiseFreq: 2.2,        // surface noise frequency — low = smooth waves, high = fractal
+    noiseAmp:  0.18,       // how far the noise displaces the surface
+    boxHeight: 0.05,       // ribbon thickness (Y)
+    boxDepth:  1.2,        // ribbon depth (Z)
+    twist:     0.4,        // progressive twist along the shape's length
+
+    // Composition
+    coverage:     0.7,     // how strongly the ribbon shows over the white background
+    fresnelPow:   2.0,     // edge falloff sharpness
+    fresnelBias:  0.0,     // tint floor — how much edge color shows face-on
+    fresnelScale: 1.0,     // amplifies the edge tint curve
+    rimStrength:  0.45,    // magenta rim intensity at glancing angles
+    glowStrength: 0.9,     // volumetric inner glow
+    colorPenetration: 0.5, // how much color fills the ribbon body (vs only edges)
+    bgOn:        1,        // 1 = white background baked in, 0 = transparent PNG export
+
+    // Colors (hex → converted to vec3 at upload time)
+    cVioletDeep: '#6B59D9',
+    cVioletSoft: '#B097F5',
+    cCyanBright: '#7BDEF0',
+    cMagenta:    '#D88CF2',
+    cPinkSoft:   '#E8C5EF',
+
+    // Seed
+    seed: 8.0,
+  };
+
+  // Capture the hardcoded defaults before any localStorage load can change
+  // them, so "Reset to defaults" always restores the original look.
+  const defaults = JSON.parse(JSON.stringify(state));
+
+  // ───── State migration ─────
+  // Old presets may have field names that have since been renamed. This
+  // function rewrites them into the current shape before the values are
+  // applied, so old saved settings continue to work.
+  function migrateState(obj) {
+    if (!obj || typeof obj !== 'object') return obj;
+    if ('bounce' in obj && !('twist' in obj)) {
+      obj.twist = obj.bounce;
+      delete obj.bounce;
+    }
+    if ('scale' in obj && !('distance' in obj)) {
+      // Old "scale" was shape-size; new "distance" is camera position.
+      // They're related but not equivalent. Inverse mapping is the closest
+      // visual translation: a bigger shape ≈ a closer camera.
+      obj.distance = 1.0 / obj.scale;
+      delete obj.scale;
+    }
+    return obj;
+  }
+
+  // ───── localStorage persistence ─────
+  // - Auto-save: every change writes the current state under STORAGE_KEY.current
+  // - Named presets: stored as a map under STORAGE_KEY.presets
+  const STORAGE_KEY = 'ribbon-shader-v1';
+  function readStorage() {
+    try { return JSON.parse(localStorage.getItem(STORAGE_KEY)) || {}; }
+    catch (_) { return {}; }
+  }
+  function writeStorage(data) {
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)); }
+    catch (_) { /* quota or disabled — silent */ }
+  }
+  function saveCurrentState() {
+    const data = readStorage();
+    data.current = JSON.parse(JSON.stringify(state));
+    writeStorage(data);
+  }
+  function loadCurrentState() {
+    const data = readStorage();
+    if (data.current && typeof data.current === 'object') {
+      Object.assign(state, migrateState(data.current));
+    }
+  }
+  function listPresets() {
+    const data = readStorage();
+    return Object.keys(data.presets || {}).sort();
+  }
+  function savePresetByName(name) {
+    const data = readStorage();
+    data.presets = data.presets || {};
+    data.presets[name] = JSON.parse(JSON.stringify(state));
+    writeStorage(data);
+  }
+  function loadPresetByName(name) {
+    const data = readStorage();
+    if (data.presets && data.presets[name]) {
+      Object.assign(state, migrateState(data.presets[name]));
+      return true;
+    }
+    return false;
+  }
+  function deletePresetByName(name) {
+    const data = readStorage();
+    if (data.presets && data.presets[name]) {
+      delete data.presets[name];
+      writeStorage(data);
+    }
+  }
+
+  // ───── WebGL setup ─────
+  const canvas = document.getElementById('gl');
+  const gl = canvas.getContext('webgl', { antialias: true, preserveDrawingBuffer: true });
+  if (!gl) { console.warn('WebGL not supported'); return; }
+
+  const vertSrc = `
+    attribute vec2 a_pos;
+    void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }
+  `;
+
+  // Shader: Liquid Carbon (Virgill / Shadertoy llK3Dy) with iridescent palette
+  // and composite-over-white. Tunable parameters exposed as uniforms.
+  const fragSrc = `
+    precision highp float;
+    uniform float iTime;
+    uniform vec2  iResolution;
+
+    uniform float u_noiseFreq;
+    uniform float u_noiseAmp;
+    uniform float u_boxHeight;
+    uniform float u_boxDepth;
+    uniform float u_twist;     // progressive twist along the shape's length
+    uniform float u_coverage;
+    uniform float u_fresnelPow;
+    uniform float u_fresnelBias;   // floor — how much tint at face-on angles
+    uniform float u_fresnelScale;  // multiplier — how aggressive the edge tint
+    uniform float u_rimStrength;
+    uniform float u_glowStrength;
+    uniform float u_colorPenetration;
+    uniform float u_bgOn;      // 1 = composite over white, 0 = transparent
+    uniform float u_shape;     // 0=strip, 1=ring, 2=möbius
+    uniform float u_rotX;
+    uniform float u_rotY;
+    uniform float u_rotZ;
+    uniform float u_distance;   // camera distance from the shape
+    uniform float u_camX;       // camera X offset (pan)
+    uniform float u_camY;       // camera Y offset (pan)
+
+    uniform vec3 u_cVioletDeep;
+    uniform vec3 u_cVioletSoft;
+    uniform vec3 u_cCyanBright;
+    uniform vec3 u_cMagenta;
+    uniform vec3 u_cPinkSoft;
+
+    #define time iTime
+    #define res iResolution
+
+    float bounce;
+
+    float sdBox(vec3 p, vec3 b) {
+      vec3 d = abs(p) - b;
+      return min(max(d.x, max(d.y, d.z)), 0.) + length(max(d, 0.));
+    }
+
+    void pR(inout vec2 p, float a) {
+      p = cos(a) * p + sin(a) * vec2(p.y, -p.x);
+    }
+
+    float noise(vec3 p) {
+      vec3 ip = floor(p);
+      p -= ip;
+      vec3 s = vec3(7, 157, 113);
+      vec4 h = vec4(0., s.yz, s.y + s.z) + dot(ip, s);
+      p = p * p * (3. - 2. * p);
+      h = mix(fract(sin(h) * 43758.5), fract(sin(h + s.x) * 43758.5), p.x);
+      h.xy = mix(h.xz, h.yw, p.y);
+      return mix(h.x, h.y, p.z);
+    }
+
+    // 2D box SDF — used for the ring and möbius cross-section
+    float sdBox2d(vec2 p, vec2 b) {
+      vec2 d = abs(p) - b;
+      return min(max(d.x, d.y), 0.) + length(max(d, 0.));
+    }
+
+    float map(vec3 p) {
+      p.z -= 1.0;
+      p *= 0.9;
+
+      // ───── 3D rotation around shape's local origin ─────
+      // Applied yaw → pitch → roll. This rotates the SDF input rather than the
+      // camera, which is the standard trick for orbiting raymarched objects.
+      pR(p.xz, u_rotY);
+      pR(p.yz, u_rotX);
+      pR(p.xy, u_rotZ);
+
+      // Shape selector. u_twist is per-shape wringing: each cross-section
+      // is rotated by an amount proportional to its position along the
+      // shape's length. The strip also gets a seed-varying offset (bounce)
+      // so the ribbon orientation is asymmetric — without it, the per-X
+      // twist would look like mirroring across X=0 instead of like a wring.
+      if (u_shape < 0.5) {
+        // ───── 0: Strip (original liquid carbon style) ─────
+        pR(p.yz, bounce + p.x * u_twist);
+        return sdBox(p + vec3(0, sin(1.6 * time), 0), vec3(20.0, u_boxHeight, u_boxDepth))
+               - u_noiseAmp * noise(u_noiseFreq * p + 3. * bounce);
+
+      } else if (u_shape < 1.5) {
+        // ───── 1: Ring — cross-section wrings as it travels around loop ─────
+        float majorR = 1.6;
+        float angle = atan(p.z, p.x);
+        vec2 q = vec2(length(p.xz) - majorR, p.y);
+        float t = angle * u_twist;
+        float c = cos(t), s = sin(t);
+        vec2 rotQ = vec2(c * q.x - s * q.y, s * q.x + c * q.y);
+        return sdBox2d(rotQ, vec2(u_boxDepth, u_boxHeight))
+               - u_noiseAmp * noise(u_noiseFreq * p + 3. * bounce);
+
+      } else {
+        // ───── 2: Möbius — intrinsic half-turn + user wring ─────
+        // The atan2 below has its discontinuity at +Z (the back of the ring,
+        // furthest from the camera at default view), so the unavoidable
+        // gradient-seam in the SDF lands where it's hardest to see.
+        float majorR = 1.6;
+        float angle = atan(p.x, -p.z);
+        vec2 q = vec2(length(p.xz) - majorR, p.y);
+        float t = angle * (0.5 + u_twist);
+        float c = cos(t), s = sin(t);
+        vec2 rotQ = vec2(c * q.x - s * q.y, s * q.x + c * q.y);
+        return sdBox2d(rotQ, vec2(u_boxDepth, u_boxHeight))
+               - u_noiseAmp * noise(u_noiseFreq * p + 3. * bounce);
+      }
+    }
+
+    vec3 calcNormal(vec3 pos) {
+      float eps = 0.0001;
+      float d = map(pos);
+      return normalize(vec3(
+        map(pos + vec3(eps, 0, 0)) - d,
+        map(pos + vec3(0, eps, 0)) - d,
+        map(pos + vec3(0, 0, eps)) - d
+      ));
+    }
+
+    // castRayx now also tracks the closest distance the ray got to the SDF
+    // surface during the march. That value (minDist) is near 0 for hits and
+    // small for near-misses, so it's ideal for producing a soft silhouette.
+    float castRayx(vec3 ro, vec3 rd, out float minDist) {
+      minDist = 1e10;
+      float function_sign = (map(ro) < 0.) ? -1. : 1.;
+      float precis = .0001;
+      float h = precis * 2.;
+      float t = 0.;
+      for (int i = 0; i < 120; i++) {
+        if (abs(h) < precis || t > 12.) break;
+        h = function_sign * map(ro + rd * t);
+        minDist = min(minDist, abs(h));
+        t += h;
+      }
+      return t;
+    }
+
+    float refr(vec3 pos, vec3 lig, vec3 dir, vec3 nor, float angle, out float t2, out vec3 nor2) {
+      float h = 0.;
+      t2 = 2.;
+      vec3 dir2 = refract(dir, nor, angle);
+      for (int i = 0; i < 50; i++) {
+        if (abs(h) > 3.) break;
+        h = map(pos + dir2 * t2);
+        t2 -= h;
+      }
+      nor2 = calcNormal(pos + dir2 * t2);
+      return (.5 * clamp(dot(-lig, nor2), 0., 1.)
+              + pow(max(dot(reflect(dir2, nor2), lig), 0.), 8.));
+    }
+
+    float softshadow(vec3 ro, vec3 rd) {
+      float sh = 1.;
+      float t = .02;
+      float h = .0;
+      for (int i = 0; i < 22; i++) {
+        if (t > 20.) continue;
+        h = map(ro + rd * t);
+        sh = min(sh, 4. * h / t);
+        t += h;
+      }
+      return sh;
+    }
+
+    void main() {
+      bounce = abs(fract(0.05 * time) - .5) * 20.;
+
+      vec2 uv = gl_FragCoord.xy / res.xy;
+      vec2 p = uv * 2. - 1.;
+
+      vec3 dir = normalize(vec3(2. * gl_FragCoord.xy - res.xy, res.y));
+      // u_distance scales the camera's Z position. Smaller = closer to the
+      // shape (more dramatic foreshortening); larger = further (flatter view).
+      // u_camX/u_camY translate the camera horizontally/vertically (pan).
+      vec3 org = vec3(u_camX, u_camY, -3. * u_distance);
+
+      vec3 color  = vec3(0.);
+      vec3 color2 = vec3(0.);
+      float minDist;
+      float t = castRayx(org, dir, minDist);
+      vec3 pos = org + dir * t;
+      vec3 nor = calcNormal(pos);
+
+      vec3 lig = normalize(vec3(.2, 6., .5));
+      float depth = clamp((1. - 0.09 * t), 0., 1.);
+
+      vec3 nor2 = vec3(0.);
+      if (t < 12.0) {
+        color2 = vec3(max(dot(lig, nor), 0.)
+                    + pow(max(dot(reflect(dir, nor), lig), 0.), 16.));
+        color2 *= clamp(softshadow(pos, lig), 0., 1.);
+        float t2;
+        color2.rgb += refr(pos, lig, dir, nor, 0.9, t2, nor2) * depth;
+        color2 -= clamp(.1 * t2, 0., 1.);
+      }
+
+      float T = 1.;
+      float intensity = 0.1 * -sin(.209 * time + 1.) + 0.05;
+      for (int i = 0; i < 128; i++) {
+        float density = 0.;
+        float nebula = noise(org + bounce);
+        density = intensity - map(org + .5 * nor2) * nebula;
+        if (density > 0.) {
+          float tmp = density / 128.;
+          T *= 1. - tmp * 100.;
+          if (T <= 0.) break;
+        }
+        org += dir * 0.078;
+      }
+
+      // ───── Iridescent palette ─────
+      // Full Schlick-style Fresnel: bias raises the floor (more tint face-on),
+      // scale amplifies the curve (more dramatic edge tint), pow shapes the
+      // falloff. Clamp to [0,1] so the tint stays well-behaved.
+      float fresRaw = pow(1.0 - max(dot(-dir, nor), 0.0), u_fresnelPow);
+      float fres = clamp(u_fresnelBias + u_fresnelScale * fresRaw, 0.0, 1.0);
+      vec3 surfTint = mix(u_cVioletSoft, u_cCyanBright, fres);
+      color2 *= surfTint;
+      color2 += fres * u_cMagenta * u_rimStrength * depth;
+
+      // Body color penetration — paints iridescent color across the surface
+      // independent of view angle, so the ribbon's interior is also colorful
+      // (not just the edges). Two overlapping sine fields based on surface
+      // position give smooth multi-hue gradients through the body.
+      float h1 = 0.5 + 0.5 * sin(pos.x * 1.2 + pos.y * 0.9);
+      float h2 = 0.5 + 0.5 * sin(pos.y * 1.6 - pos.x * 0.7 + 0.6);
+      vec3 bodyTint = mix(u_cVioletDeep, u_cVioletSoft, h1);
+      bodyTint = mix(bodyTint, u_cCyanBright, h2 * 0.7);
+      color2 += bodyTint * u_colorPenetration * depth * 0.5;
+
+      vec3 basecol = mix(u_cCyanBright, u_cVioletDeep, 0.45);
+      T = clamp(T, 0., 1.5);
+      color += basecol * exp(4. * (0.5 - T) - 0.8) * u_glowStrength;
+
+      color2 *= depth;
+      color2 += (1. - depth) * u_cPinkSoft * noise(6. * dir + 0.3 * time) * 0.05;
+
+      // ───── Composite with alpha ─────
+      // Hard hit mask: t < 12 means the raymarcher converged on a surface.
+      float hit = step(t, 11.99);
+      vec3 sceneColor = (1. * color + 0.8 * color2) * 1.3;
+      vec3 sceneClamped = min(sceneColor, vec3(1.0));
+      float presence = max(length(sceneColor) - 0.04, 0.0) * hit;
+      float coverage = clamp(presence * u_coverage, 0.0, 1.0);
+
+      // Two output modes:
+      //   u_bgOn = 1 → bake white background into the pixel. Looks identical on
+      //               screen, but the PNG export will have a solid white bg.
+      //   u_bgOn = 0 → output premultiplied alpha. On screen, the white body
+      //               background shows through transparent areas (visually
+      //               identical). PNG export preserves the alpha channel,
+      //               giving a transparent-background PNG.
+      if (u_bgOn > 0.5) {
+        vec3 baked = mix(vec3(1.0), sceneClamped, coverage);
+        gl_FragColor = vec4(baked, 1.0);
+      } else {
+        gl_FragColor = vec4(sceneClamped * coverage, coverage);
+      }
+    }
+  `;
+
+  // ───── Compile / link ─────
+  function compile(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      console.error('Shader compile error:\n' + gl.getShaderInfoLog(s));
+    }
+    return s;
+  }
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compile(gl.VERTEX_SHADER, vertSrc));
+  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fragSrc));
+  gl.linkProgram(prog);
+  gl.useProgram(prog);
+
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER,
+    new Float32Array([-1,-1, 1,-1, -1,1, -1,1, 1,-1, 1,1]),
+    gl.STATIC_DRAW);
+  const aPos = gl.getAttribLocation(prog, 'a_pos');
+  gl.enableVertexAttribArray(aPos);
+  gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+  // Uniform locations
+  const U = (name) => gl.getUniformLocation(prog, name);
+  const uLoc = {
+    time: U('iTime'), res: U('iResolution'),
+    noiseFreq: U('u_noiseFreq'), noiseAmp: U('u_noiseAmp'),
+    boxHeight: U('u_boxHeight'), boxDepth: U('u_boxDepth'),
+    twist: U('u_twist'),
+    coverage: U('u_coverage'), fresnelPow: U('u_fresnelPow'),
+    fresnelBias: U('u_fresnelBias'), fresnelScale: U('u_fresnelScale'),
+    rimStrength: U('u_rimStrength'), glowStrength: U('u_glowStrength'),
+    colorPenetration: U('u_colorPenetration'),
+    bgOn: U('u_bgOn'),
+    shape: U('u_shape'),
+    rotX: U('u_rotX'), rotY: U('u_rotY'), rotZ: U('u_rotZ'),
+    distance: U('u_distance'),
+    camX: U('u_camX'), camY: U('u_camY'),
+    cVioletDeep: U('u_cVioletDeep'), cVioletSoft: U('u_cVioletSoft'),
+    cCyanBright: U('u_cCyanBright'), cMagenta: U('u_cMagenta'),
+    cPinkSoft: U('u_cPinkSoft'),
+  };
+
+  function hexToVec3(hex) {
+    return [
+      parseInt(hex.slice(1, 3), 16) / 255,
+      parseInt(hex.slice(3, 5), 16) / 255,
+      parseInt(hex.slice(5, 7), 16) / 255,
+    ];
+  }
+
+  function uploadUniforms() {
+    gl.uniform1f(uLoc.time, state.seed);
+    gl.uniform2f(uLoc.res, canvas.width, canvas.height);
+    gl.uniform1f(uLoc.noiseFreq, state.noiseFreq);
+    gl.uniform1f(uLoc.noiseAmp, state.noiseAmp);
+    gl.uniform1f(uLoc.boxHeight, state.boxHeight);
+    gl.uniform1f(uLoc.boxDepth, state.boxDepth);
+    gl.uniform1f(uLoc.twist, state.twist);
+    gl.uniform1f(uLoc.coverage, state.coverage);
+    gl.uniform1f(uLoc.fresnelPow, state.fresnelPow);
+    gl.uniform1f(uLoc.fresnelBias, state.fresnelBias);
+    gl.uniform1f(uLoc.fresnelScale, state.fresnelScale);
+    gl.uniform1f(uLoc.rimStrength, state.rimStrength);
+    gl.uniform1f(uLoc.glowStrength, state.glowStrength);
+    gl.uniform1f(uLoc.colorPenetration, state.colorPenetration);
+    gl.uniform1f(uLoc.bgOn, state.bgOn);
+    gl.uniform1f(uLoc.shape, state.shape);
+    gl.uniform1f(uLoc.rotX, state.rotX);
+    gl.uniform1f(uLoc.rotY, state.rotY);
+    gl.uniform1f(uLoc.rotZ, state.rotZ);
+    gl.uniform1f(uLoc.distance, state.distance);
+    gl.uniform1f(uLoc.camX, state.camX);
+    gl.uniform1f(uLoc.camY, state.camY);
+    gl.uniform3fv(uLoc.cVioletDeep, hexToVec3(state.cVioletDeep));
+    gl.uniform3fv(uLoc.cVioletSoft, hexToVec3(state.cVioletSoft));
+    gl.uniform3fv(uLoc.cCyanBright, hexToVec3(state.cCyanBright));
+    gl.uniform3fv(uLoc.cMagenta,    hexToVec3(state.cMagenta));
+    gl.uniform3fv(uLoc.cPinkSoft,   hexToVec3(state.cPinkSoft));
+  }
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const w = Math.floor(canvas.clientWidth  * dpr);
+    const h = Math.floor(canvas.clientHeight * dpr);
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w; canvas.height = h;
+      gl.viewport(0, 0, w, h);
+    }
+  }
+
+  const panReadout = document.getElementById('panReadout');
+  function render() {
+    resize();
+    uploadUniforms();
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    panReadout.textContent = `${state.camX.toFixed(2)}, ${state.camY.toFixed(2)}`;
+  }
+
+  // ───── Drag-to-pan ─────
+  // Drag anywhere on the canvas to translate the camera in X/Y. Sensitivity
+  // scales with u_distance so panning feels consistent at any zoom: when you
+  // zoom in close, the same drag pixel-distance produces a smaller world
+  // offset (which means the same apparent screen-space pan speed).
+  let isDragging = false;
+  let dragStart = { x: 0, y: 0, camX: 0, camY: 0 };
+
+  canvas.addEventListener('mousedown', (e) => {
+    isDragging = true;
+    dragStart.x = e.clientX;
+    dragStart.y = e.clientY;
+    dragStart.camX = state.camX;
+    dragStart.camY = state.camY;
+    canvas.classList.add('dragging');
+  });
+
+  window.addEventListener('mousemove', (e) => {
+    if (!isDragging) return;
+    const sensitivity = 0.005 * state.distance;
+    const dx = e.clientX - dragStart.x;
+    const dy = e.clientY - dragStart.y;
+    // X: drag right → scene appears to move right → camera moves LEFT (subtract).
+    // Y: drag down → scene appears to move down → camera moves UP in WebGL
+    //    coords (add — WebGL Y is bottom-up, but the canvas's frame_y is in
+    //    pixel coords with the same orientation as world Y after `res.y` flip,
+    //    so this empirically matches the natural "scene-follows-mouse" feel).
+    state.camX = dragStart.camX - dx * sensitivity;
+    state.camY = dragStart.camY + dy * sensitivity;
+    render();
+  });
+
+  window.addEventListener('mouseup', () => {
+    if (!isDragging) return;
+    isDragging = false;
+    canvas.classList.remove('dragging');
+    saveCurrentState();   // commit final pan when the drag ends
+  });
+
+  canvas.addEventListener('dblclick', () => {
+    state.camX = 0;
+    state.camY = 0;
+    render();
+    saveCurrentState();
+  });
+
+  // Debounce resize re-renders so dragging window edges doesn't melt the GPU
+  let resizeTimer;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(render, 100);
+  });
+
+  // ───── UI ─────
+  const panel = document.getElementById('panel');
+  const sliders = [
+    { section: 'Shape' },
+    { k: 'distance',     label: 'Distance',     min: 0.05, max: 3,   step: 0.01 },
+    { k: 'rotX',         label: 'Rotate X',     min: -3.14, max: 3.14, step: 0.01 },
+    { k: 'rotY',         label: 'Rotate Y',     min: -3.14, max: 3.14, step: 0.01 },
+    { k: 'rotZ',         label: 'Rotate Z',     min: -3.14, max: 3.14, step: 0.01 },
+    { k: 'noiseFreq',    label: 'Smoothness',   min: 0.5, max: 8,    step: 0.05, invert: true,
+      hint: 'Lower = smoother flowing ribbon' },
+    { k: 'noiseAmp',     label: 'Displacement', min: 0,   max: 0.6,  step: 0.005 },
+    { k: 'boxHeight',    label: 'Thickness',    min: 0.01, max: 0.4, step: 0.005 },
+    { k: 'boxDepth',     label: 'Depth',        min: 0.2, max: 3,    step: 0.05 },
+    { k: 'twist',        label: 'Twist',        min: -1,  max: 1,    step: 0.01 },
+
+    { section: 'Composition' },
+    { k: 'coverage',     label: 'Coverage',     min: 0.1, max: 2,    step: 0.01 },
+    { k: 'fresnelPow',   label: 'Edge falloff', min: 0.5, max: 6,    step: 0.05 },
+    { k: 'fresnelBias',  label: 'Fresnel bias', min: -0.5, max: 1,  step: 0.01 },
+    { k: 'fresnelScale', label: 'Fresnel scale',min: 0,   max: 3,    step: 0.01 },
+    { k: 'rimStrength',  label: 'Magenta rim',  min: 0,   max: 1.5,  step: 0.01 },
+    { k: 'glowStrength', label: 'Inner glow',   min: 0,   max: 2,    step: 0.01 },
+    { k: 'colorPenetration', label: 'Body color', min: 0, max: 2,    step: 0.01 },
+  ];
+
+  // Labels describe WHERE each color is used in the shader, so they stay
+  // meaningful even if the user swaps the actual hue. The data keys (cVioletDeep
+  // etc.) are preserved so existing saved presets continue to load.
+  const colors = [
+    { k: 'cVioletDeep', label: 'Core' },   // inner volumetric glow + body shadow
+    { k: 'cVioletSoft', label: 'Body' },   // face-on surface tint
+    { k: 'cCyanBright', label: 'Edge' },   // glancing-angle surface tint
+    { k: 'cMagenta',    label: 'Rim' },    // thin chromatic highlight line
+    { k: 'cPinkSoft',   label: 'Mist' },   // far-distance haze
+  ];
+
+  let html = '';
+  sliders.forEach(c => {
+    if (c.section) {
+      html += `<h3>${c.section}</h3>`;
+      // Inject the shape selector at the top of the Shape section
+      if (c.section === 'Shape') {
+        html += `<select id="shapeSelect" class="preset-select" data-k="shape">
+          <option value="0">Strip</option>
+          <option value="1">Ring</option>
+          <option value="2">Möbius</option>
+        </select>`;
+      }
+      return;
+    }
+    html += `<div class="row">
+      <label>${c.label}</label>
+      <input type="range" data-k="${c.k}" min="${c.min}" max="${c.max}" step="${c.step}" value="${state[c.k]}">
+      <span class="val"></span>
+    </div>`;
+  });
+  html += `<h3>Colors</h3>`;
+  colors.forEach(c => {
+    html += `<div class="row">
+      <label>${c.label}</label>
+      <input type="color" data-k="${c.k}" value="${state[c.k]}">
+      <span class="hex">${state[c.k]}</span>
+    </div>`;
+  });
+  html += `
+    <h3>Seed</h3>
+    <div class="seedRow">Current: <strong id="seedLabel">${state.seed.toFixed(2)}</strong></div>
+    <button class="btn" id="randomBtn">Randomize seed</button>
+    <h3>Presets</h3>
+    <select id="presetSelect" class="preset-select"></select>
+    <button class="btn" id="savePresetBtn">Save current as preset</button>
+    <button class="btn secondary" id="deletePresetBtn">Delete selected</button>
+    <button class="btn secondary" id="copyJsonBtn">Copy settings JSON</button>
+    <button class="btn secondary" id="importJsonBtn">Import settings JSON</button>
+    <div class="hint">Settings auto-save in your browser. Presets are named snapshots — load anytime. Use Copy / Import JSON to share with others.</div>
+    <h3>Export</h3>
+    <div class="row-toggle">
+      <input type="checkbox" id="bgOnToggle" data-k="bgOn" ${state.bgOn ? 'checked' : ''}>
+      <label for="bgOnToggle">White background (off = transparent PNG)</label>
+    </div>
+    <button class="btn" id="saveBtn">Save PNG</button>
+    <button class="btn secondary" id="resetBtn">Reset to defaults</button>
+  `;
+  panel.innerHTML = html;
+
+  function syncVals() {
+    panel.querySelectorAll('input[type="range"]').forEach(inp => {
+      inp.nextElementSibling.textContent = (+inp.value).toFixed(2);
+    });
+    panel.querySelectorAll('input[type="color"]').forEach(inp => {
+      inp.nextElementSibling.textContent = inp.value.toUpperCase();
+    });
+    document.getElementById('seedLabel').textContent = state.seed.toFixed(2);
+  }
+
+  // Push every state value into its matching input or select — used after a
+  // preset load or "Reset to defaults" so the controls reflect the new state.
+  function syncInputsFromState() {
+    panel.querySelectorAll('input, select').forEach(el => {
+      const k = el.dataset.k;
+      if (!k || !(k in state)) return;
+      if (el.type === 'checkbox') el.checked = !!state[k];
+      else el.value = state[k];
+    });
+  }
+
+  panel.addEventListener('input', e => {
+    const inp = e.target;
+    if (inp.tagName !== 'INPUT') return;
+    const k = inp.dataset.k;
+    if (inp.type === 'color')          state[k] = inp.value;
+    else if (inp.type === 'checkbox')  state[k] = inp.checked ? 1 : 0;
+    else                               state[k] = +inp.value;
+    syncVals();
+    render();
+    saveCurrentState();   // auto-save on every change
+  });
+
+  // <select> elements fire 'change', not 'input' (consistently across browsers)
+  panel.addEventListener('change', e => {
+    const sel = e.target;
+    if (sel.tagName !== 'SELECT' || !sel.dataset.k) return;
+    const k = sel.dataset.k;
+    state[k] = +sel.value;
+    syncVals();
+    render();
+    saveCurrentState();
+  });
+
+  document.getElementById('randomBtn').addEventListener('click', () => {
+    state.seed = Math.random() * 100;
+    syncVals();
+    render();
+    saveCurrentState();
+  });
+
+  // ───── Preset buttons ─────
+  const presetSelect = document.getElementById('presetSelect');
+
+  function refreshPresetDropdown(selected) {
+    const names = listPresets();
+    presetSelect.innerHTML =
+      `<option value="">${names.length ? '— select preset —' : '(no saved presets yet)'}</option>` +
+      names.map(n => {
+        const opt = document.createElement('option');
+        opt.value = n;
+        opt.textContent = n;   // textContent guards against weird preset names
+        return opt.outerHTML;
+      }).join('');
+    if (selected) presetSelect.value = selected;
+  }
+
+  presetSelect.addEventListener('change', () => {
+    const name = presetSelect.value;
+    if (!name) return;
+    if (loadPresetByName(name)) {
+      syncInputsFromState();
+      syncVals();
+      render();
+      saveCurrentState();
+    }
+  });
+
+  document.getElementById('savePresetBtn').addEventListener('click', () => {
+    const name = prompt('Name this preset:');
+    if (!name || !name.trim()) return;
+    const trimmed = name.trim();
+    savePresetByName(trimmed);
+    refreshPresetDropdown(trimmed);
+  });
+
+  document.getElementById('deletePresetBtn').addEventListener('click', () => {
+    const name = presetSelect.value;
+    if (!name) return;
+    if (!confirm(`Delete preset "${name}"?`)) return;
+    deletePresetByName(name);
+    refreshPresetDropdown();
+  });
+
+  document.getElementById('copyJsonBtn').addEventListener('click', () => {
+    const json = JSON.stringify(state, null, 2);
+    navigator.clipboard.writeText(json).then(() => {
+      const btn = document.getElementById('copyJsonBtn');
+      const orig = btn.textContent;
+      btn.textContent = 'Copied ✓';
+      setTimeout(() => btn.textContent = orig, 1200);
+    });
+  });
+
+  document.getElementById('importJsonBtn').addEventListener('click', () => {
+    const text = prompt('Paste settings JSON:');
+    if (!text) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch (err) {
+      alert('That doesn\'t look like valid JSON.\n\n' + err.message);
+      return;
+    }
+    if (typeof parsed !== 'object' || parsed === null) {
+      alert('Expected a JSON object of settings.');
+      return;
+    }
+    // Only copy known keys so a stray field can't corrupt state
+    migrateState(parsed);
+    Object.keys(state).forEach(k => {
+      if (k in parsed) state[k] = parsed[k];
+    });
+    syncInputsFromState();
+    syncVals();
+    render();
+    saveCurrentState();
+    presetSelect.value = '';   // clear preset selection since we just overrode
+  });
+
+  document.getElementById('saveBtn').addEventListener('click', () => {
+    const btn = document.getElementById('saveBtn');
+    const orig = btn.textContent;
+    btn.textContent = 'Rendering…';
+    setTimeout(() => {
+      render();
+      canvas.toBlob(blob => {
+        const link = document.createElement('a');
+        link.download = `ribbon-seed-${state.seed.toFixed(2)}.png`;
+        link.href = URL.createObjectURL(blob);
+        link.click();
+        URL.revokeObjectURL(link.href);
+        btn.textContent = 'Saved ✓';
+        setTimeout(() => btn.textContent = orig, 1200);
+      }, 'image/png');
+    }, 30);
+  });
+
+  document.getElementById('resetBtn').addEventListener('click', () => {
+    Object.assign(state, defaults);
+    syncInputsFromState();
+    syncVals();
+    render();
+    saveCurrentState();
+    presetSelect.value = '';
+  });
+
+  // ───── First-run init ─────
+  // Order matters: load from storage → push values into inputs → sync labels
+  // → populate preset dropdown → render.
+  loadCurrentState();
+  syncInputsFromState();
+  syncVals();
+  refreshPresetDropdown();
+  render();
+})();
+</script>
+</body>
+</html>
